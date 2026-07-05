@@ -9,8 +9,15 @@ ACCOUNT="+358440537697"
 declare -A SENDER_NAMES=(
   ["+358407180484"]="Oona"
   ["23398f47-9561-40e3-bf4b-299f83cd8040"]="Ale"
+  ["$ACCOUNT"]="You"
 )
 ALLOWED_SENDERS=("${!SENDER_NAMES[@]}")
+
+# Marker prepended to every message the bot sends to itself (Note to Self).
+# Signal echoes our own outgoing self-chat messages back through `receive`
+# just like a real incoming message — without this marker the bot would see
+# its own reply next poll and reply to itself forever.
+SELF_ECHO_PREFIX="🤖"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 LOG_FILE="$SCRIPT_DIR/signal-bot.log"
@@ -34,7 +41,8 @@ log "Initializing..."
 mkdir -p "$INBOX" "$HISTORY_DIR"
 log "Inbox ready: $INBOX"
 
-# Extract body text from signal-cli receipt
+# Extract body text from a top-level (unindented) "Body:" field — this is how
+# a normal incoming message from another person shows up.
 extract_body() {
   local receipt="$1"
   local body
@@ -42,14 +50,57 @@ extract_body() {
   echo "$body"
 }
 
+# Note-to-Self replies (typed on your own phone) arrive as a nested, indented
+# "Received sync sent message" block addressed "To: ... $ACCOUNT" rather than a
+# top-level Envelope Body — this pulls the body out of that nested section, but
+# only when you're the sole recipient (i.e. an actual self-note, not you
+# messaging someone else, which would list their name/number instead).
+extract_self_note_body() {
+  local block="$1"
+  echo "$block" | grep -q "Received sync sent message" || { echo ""; return; }
+  echo "$block" | grep -qP "^\s*To:.*\Q$ACCOUNT\E" || { echo ""; return; }
+  echo "$block" | sed -n '/^\s*Body:/,/^\s*With profile key/p' | grep -oP '^\s*Body:\s*\K.*' | head -1
+}
+
+# Extract sender identifier (phone number or UUID) from a single envelope block
+extract_sender() {
+  local block="$1"
+  echo "$block" | grep "Envelope from:" | grep -oP '”\s+\K\S+(?=\s+\(device)' | head -1
+}
+
+# Split a raw signal-cli receipt into one chunk per envelope (blank-line separated),
+# so multiple messages/senders in one poll cycle never get their bodies mixed up.
+# (Pure bash, not awk — mawk's printf doesn't emit real NUL bytes for "\0".)
+split_envelopes() {
+  local receipt="$1"
+  local block=""
+  local line
+  while IFS= read -r line; do
+    if [ -z "$line" ]; then
+      [ -n "$block" ] && printf '%s\0' "$block"
+      block=""
+    else
+      block="${block:+$block$'\n'}$line"
+    fi
+  done <<< "$receipt"
+  [ -n "$block" ] && printf '%s\0' "$block"
+}
+
 # Send reply via signal-cli. Never lets a failed send kill the bot process.
 send_reply() {
   local recipient="$1"
   local message="$2"
-  local name rc send_output
+  local name rc send_output wire_message
   name=$(display_name "$recipient")
 
-  send_output=$(signal-cli -a "$ACCOUNT" send -m "$message" "$recipient" 2>&1)
+  # Tag self-chat messages so we can recognize and ignore our own echo on the next poll
+  if [ "$recipient" = "$ACCOUNT" ]; then
+    wire_message="$SELF_ECHO_PREFIX $message"
+  else
+    wire_message="$message"
+  fi
+
+  send_output=$(signal-cli -a "$ACCOUNT" send -m "$wire_message" "$recipient" 2>&1)
   rc=$?
 
   if [ "$rc" -ne 0 ]; then
@@ -213,62 +264,70 @@ while true; do
     # the only remaining copy if our parsing misses something.
     raw_file="$INBOX/raw_$(date +%s).txt"
     echo "$RECEIPT" > "$raw_file" 2>/dev/null || true
+    log "Polled: got a receipt → $raw_file"
 
-    # Figure out which whitelisted people sent something this cycle
-    raw_senders=$(echo "$RECEIPT" | grep "Envelope from:" | grep -oP '”\s+\K\S+(?=\s+\(device)' | sort -u 2>/dev/null || true)
-    log "Polled: activity from [$(echo "$raw_senders" | xargs | tr ' ' ',')] → $raw_file"
+    # Process each envelope on its own, so simultaneous messages from
+    # different people (or self-chat + a real message) never get their
+    # sender/body mixed up.
+    while IFS= read -r -d '' block; do
+      echo "$block" | grep -q "Envelope from:" || continue
 
-    senders=""
-    unknown_senders=""
-    for raw in $raw_senders; do
-      [ "$raw" = "$ACCOUNT" ] && continue
+      raw=$(extract_sender "$block")
+      [ -z "$raw" ] && continue
+
       matched=0
       for allowed in "${ALLOWED_SENDERS[@]}"; do
-        if [ "$raw" = "$allowed" ]; then
-          senders="$senders $raw"
-          matched=1
-          break
-        fi
+        [ "$raw" = "$allowed" ] && { matched=1; break; }
       done
-      [ "$matched" -eq 0 ] && unknown_senders="$unknown_senders $raw"
-    done
-    senders=$(echo "$senders" | xargs)
-    unknown_senders=$(echo "$unknown_senders" | xargs)
 
-    if [ -n "$unknown_senders" ]; then
-      log "Ignored message(s) from non-whitelisted contact(s): $unknown_senders"
-    fi
+      if [ "$matched" -eq 0 ]; then
+        log "Ignored message from non-whitelisted contact: $raw"
+        continue
+      fi
 
-    if [ -z "$senders" ]; then
-      log "Polled: own sync traffic / receipts only, nothing to act on"
-    else
-      for sender in $senders; do
-        NAME=$(display_name "$sender")
+      sender="$raw"
+      NAME=$(display_name "$sender")
 
-        msg_file="$INBOX/msg_$(date +%s)_${sender}.txt"
-        echo "$RECEIPT" > "$msg_file" 2>/dev/null || true
+      if [ "$sender" = "$ACCOUNT" ]; then
+        # Self-chat: only a genuine Note-to-Self (sync-sent, addressed to
+        # yourself) counts. A sync-sent message you sent to someone else, or a
+        # bare read-receipt/typing sync with no note content, is not a message
+        # for the bot to act on.
+        BODY=$(extract_self_note_body "$block")
+      else
+        BODY=$(extract_body "$block")
+      fi
 
-        BODY=$(extract_body "$RECEIPT")
-        log "Message from $NAME: $BODY"
+      [ -z "$BODY" ] && continue
 
-        SYSTEM_PROMPT=$(load_system_prompt)
-        USER_MESSAGE="Message from $NAME: $BODY"
+      # If this is our own self-chat echo coming back through receive, skip it —
+      # otherwise the bot would see its own reply and reply to itself forever.
+      if [ "$sender" = "$ACCOUNT" ] && [[ "$BODY" == "$SELF_ECHO_PREFIX"* ]]; then
+        continue
+      fi
 
-        HISTORY=$(load_history "$sender")
-        MESSAGES_JSON=$(build_messages_json "$SYSTEM_PROMPT" "$HISTORY" "$USER_MESSAGE")
+      msg_file="$INBOX/msg_$(date +%s)_${sender}.txt"
+      echo "$block" > "$msg_file" 2>/dev/null || true
 
-        RESPONSE=$(call_lmstudio "$MESSAGES_JSON")
-        REPLY=$(extract_reply "$RESPONSE")
+      log "Message from $NAME: $BODY"
 
-        if [ -n "$REPLY" ]; then
-          if send_reply "$sender" "$REPLY"; then
-            save_exchange "$sender" "$USER_MESSAGE" "$REPLY"
-          fi
-        else
-          log "LLM gave an empty reply for $NAME, not sending anything"
+      SYSTEM_PROMPT=$(load_system_prompt)
+      USER_MESSAGE="Message from $NAME: $BODY"
+
+      HISTORY=$(load_history "$sender")
+      MESSAGES_JSON=$(build_messages_json "$SYSTEM_PROMPT" "$HISTORY" "$USER_MESSAGE")
+
+      RESPONSE=$(call_lmstudio "$MESSAGES_JSON")
+      REPLY=$(extract_reply "$RESPONSE")
+
+      if [ -n "$REPLY" ]; then
+        if send_reply "$sender" "$REPLY"; then
+          save_exchange "$sender" "$USER_MESSAGE" "$REPLY"
         fi
-      done
-    fi
+      else
+        log "LLM gave an empty reply for $NAME, not sending anything"
+      fi
+    done < <(split_envelopes "$RECEIPT")
   fi
 
   sleep 45
