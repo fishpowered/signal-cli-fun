@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+# signal-bot.sh — Read Signal messages and reply via lmstudio
+set -euo pipefail
+
+# ── config ─────────────────────────────────────────────────────────────────
+ACCOUNT="+358440537697"
+
+# Only reply to these sender identifiers (whitelist), mapped to friendly names for logging
+declare -A SENDER_NAMES=(
+  ["+358407180484"]="Oona"
+  ["23398f47-9561-40e3-bf4b-299f83cd8040"]="Ale"
+)
+ALLOWED_SENDERS=("${!SENDER_NAMES[@]}")
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+LOG_FILE="$SCRIPT_DIR/signal-bot.log"
+INBOX="$SCRIPT_DIR/inbox"
+HISTORY_DIR="$SCRIPT_DIR/history"
+CHARACTER_FILE="$SCRIPT_DIR/character_profile.md"
+LMSTUDIO_URL="http://localhost:1234/v1/chat/completions"
+
+# ── helpers ────────────────────────────────────────────────────────────────
+# Single logging function — everything goes through here so the log file and
+# the live tmux view (watch.sh) always show the exact same, human-readable output.
+log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*" | tee -a "$LOG_FILE"; }
+
+# Friendly name for a sender id (falls back to the raw id if unknown)
+display_name() {
+  local id="$1"
+  echo "${SENDER_NAMES[$id]:-$id}"
+}
+
+log "Initializing..."
+mkdir -p "$INBOX" "$HISTORY_DIR"
+log "Inbox ready: $INBOX"
+
+# Extract body text from signal-cli receipt
+extract_body() {
+  local receipt="$1"
+  local body
+  body=$(echo "$receipt" | sed -n '/^Body:/,/^With profile key/p' | grep '^Body:' | sed 's/^Body: //')
+  echo "$body"
+}
+
+# Send reply via signal-cli. Never lets a failed send kill the bot process.
+send_reply() {
+  local recipient="$1"
+  local message="$2"
+  local name rc send_output
+  name=$(display_name "$recipient")
+
+  send_output=$(signal-cli -a "$ACCOUNT" send -m "$message" "$recipient" 2>&1)
+  rc=$?
+
+  if [ "$rc" -ne 0 ]; then
+    log "SEND FAILED → $name: $send_output"
+    return 1
+  fi
+  log "Sent → $name: $message"
+}
+
+# Get conversation history file for a sender
+get_history_file() {
+  local sender="$1"
+  echo "$HISTORY_DIR/history_${sender}.txt"
+}
+
+# Load conversation history for a sender (last 20 exchanges)
+load_history() {
+  local sender="$1"
+  local history_file
+  history_file=$(get_history_file "$sender")
+
+  if [ -f "$history_file" ]; then
+    # Last 20 exchanges (40 lines: user+assistant pairs)
+    tail -80 "$history_file"
+  else
+    echo ""
+  fi
+}
+
+# Append a conversation exchange to history
+save_exchange() {
+  local sender="$1"
+  local user_msg="$2"
+  local assistant_msg="$3"
+  local history_file
+  history_file=$(get_history_file "$sender")
+
+  echo "USER: $user_msg" >> "$history_file"
+  echo "ASSISTANT: $assistant_msg" >> "$history_file"
+}
+
+# Load the character personality file as the system prompt
+load_system_prompt() {
+  local character
+  if [ -f "$CHARACTER_FILE" ]; then
+    character=$(cat "$CHARACTER_FILE")
+  else
+    character="You are Matt's AI assistant."
+  fi
+
+  cat <<EOF
+$character
+
+---
+You are chatting with Matt's partner over Signal, fully in character as the persona above.
+Be natural and stay in character. Keep replies short (1-2 sentences max).
+Respond in the same language as the sender. Only answer the latest message.
+EOF
+}
+
+# Build messages array JSON (as a JSON array) from history + current message
+build_messages_json() {
+  local system_prompt="$1"
+  local history="$2"
+  local current_user="$3"
+
+  jq -n --arg system "$system_prompt" '[{"role": "system", "content": $system}]' | \
+  {
+    local messages
+    messages=$(cat)
+
+    if [ -n "$history" ]; then
+      while IFS= read -r line; do
+        if [[ "$line" == USER:* ]]; then
+          local content="${line#USER: }"
+          messages=$(echo "$messages" | jq --arg content "$content" '. + [{"role": "user", "content": $content}]')
+        elif [[ "$line" == ASSISTANT:* ]]; then
+          local content="${line#ASSISTANT: }"
+          messages=$(echo "$messages" | jq --arg content "$content" '. + [{"role": "assistant", "content": $content}]')
+        fi
+      done <<< "$history"
+    fi
+
+    messages=$(echo "$messages" | jq --arg content "$current_user" '. + [{"role": "user", "content": $content}]')
+    echo "$messages"
+  }
+}
+
+# Call lmstudio API
+call_lmstudio() {
+  local messages_json="$1"
+
+  local response
+  response=$(jq -n --argjson messages "$messages_json" \
+    '{"model": "qwen/qwen3.6-35b-a3b", "messages": $messages}' | \
+    curl -s --max-time 300 "$LMSTUDIO_URL" \
+      -H "Content-Type: application/json" \
+      -d @-) || true
+
+  echo "$response"
+}
+
+# Extract reply text from lmstudio JSON response
+extract_reply() {
+  local json="$1"
+  echo "$json" | python3 -c "import sys, json; data=json.load(sys.stdin); print(data['choices'][0]['message']['content'])" 2>/dev/null || echo ""
+}
+
+# Send an opening message to a sender we've never talked to before
+initiate_conversation() {
+  local sender="$1"
+  local name
+  name=$(display_name "$sender")
+  log "No history with $name — sending opening message..."
+
+  local system_prompt
+  system_prompt=$(load_system_prompt)
+
+  local opener_instruction="You haven't spoken to this person yet. Send a short, natural opening message to start the conversation, in character. Keep it 1-2 sentences."
+  local messages_json
+  messages_json=$(jq -n --arg system "$system_prompt" --arg user "$opener_instruction" \
+    '[{"role": "system", "content": $system}, {"role": "user", "content": $user}]')
+
+  local response
+  response=$(call_lmstudio "$messages_json")
+
+  local reply
+  reply=$(extract_reply "$response")
+
+  if [ -n "$reply" ]; then
+    if send_reply "$sender" "$reply"; then
+      save_exchange "$sender" "$opener_instruction" "$reply"
+    fi
+  else
+    log "Could not generate an opener for $name (empty LLM response)"
+  fi
+}
+
+# ── main loop ──────────────────────────────────────────────────────────────
+
+log "=== signal-bot starting (polling every 45s) ==="
+
+# On startup, kick off a conversation with any allowed sender we have no history with
+for sender in "${ALLOWED_SENDERS[@]}"; do
+  history_file=$(get_history_file "$sender")
+  if [ ! -f "$history_file" ]; then
+    initiate_conversation "$sender"
+  else
+    log "History exists for $(display_name "$sender"), skipping opener."
+  fi
+done
+
+while true; do
+  RECEIPT=$(signal-cli -a "$ACCOUNT" receive 2>&1)
+
+  if ! echo "$RECEIPT" | grep -q "Envelope from:"; then
+    log "Polled: no new messages"
+  else
+    # Always keep the raw receipt on disk, even if we fail to parse it below —
+    # once signal-cli hands us a message it's gone from the server, so this is
+    # the only remaining copy if our parsing misses something.
+    raw_file="$INBOX/raw_$(date +%s).txt"
+    echo "$RECEIPT" > "$raw_file" 2>/dev/null || true
+
+    # Figure out which whitelisted people sent something this cycle
+    raw_senders=$(echo "$RECEIPT" | grep "Envelope from:" | grep -oP '”\s+\K\S+(?=\s+\(device)' | sort -u 2>/dev/null || true)
+    log "Polled: activity from [$(echo "$raw_senders" | xargs | tr ' ' ',')] → $raw_file"
+
+    senders=""
+    unknown_senders=""
+    for raw in $raw_senders; do
+      [ "$raw" = "$ACCOUNT" ] && continue
+      matched=0
+      for allowed in "${ALLOWED_SENDERS[@]}"; do
+        if [ "$raw" = "$allowed" ]; then
+          senders="$senders $raw"
+          matched=1
+          break
+        fi
+      done
+      [ "$matched" -eq 0 ] && unknown_senders="$unknown_senders $raw"
+    done
+    senders=$(echo "$senders" | xargs)
+    unknown_senders=$(echo "$unknown_senders" | xargs)
+
+    if [ -n "$unknown_senders" ]; then
+      log "Ignored message(s) from non-whitelisted contact(s): $unknown_senders"
+    fi
+
+    if [ -z "$senders" ]; then
+      log "Polled: own sync traffic / receipts only, nothing to act on"
+    else
+      for sender in $senders; do
+        NAME=$(display_name "$sender")
+
+        msg_file="$INBOX/msg_$(date +%s)_${sender}.txt"
+        echo "$RECEIPT" > "$msg_file" 2>/dev/null || true
+
+        BODY=$(extract_body "$RECEIPT")
+        log "Message from $NAME: $BODY"
+
+        SYSTEM_PROMPT=$(load_system_prompt)
+        USER_MESSAGE="Message from $NAME: $BODY"
+
+        HISTORY=$(load_history "$sender")
+        MESSAGES_JSON=$(build_messages_json "$SYSTEM_PROMPT" "$HISTORY" "$USER_MESSAGE")
+
+        RESPONSE=$(call_lmstudio "$MESSAGES_JSON")
+        REPLY=$(extract_reply "$RESPONSE")
+
+        if [ -n "$REPLY" ]; then
+          if send_reply "$sender" "$REPLY"; then
+            save_exchange "$sender" "$USER_MESSAGE" "$REPLY"
+          fi
+        else
+          log "LLM gave an empty reply for $NAME, not sending anything"
+        fi
+      done
+    fi
+  fi
+
+  sleep 45
+done
