@@ -46,7 +46,10 @@ log "Inbox ready: $INBOX"
 extract_body() {
   local receipt="$1"
   local body
-  body=$(echo "$receipt" | sed -n '/^Body:/,/^With profile key/p' | grep '^Body:' | sed 's/^Body: //')
+  # Non-text envelopes (reactions, typing indicators, receipts) have no
+  # Body: field, which makes grep exit 1 with no match — guard with `|| true`
+  # so that doesn't propagate through this assignment and trip `set -e`.
+  body=$(echo "$receipt" | sed -n '/^Body:/,/^With profile key/p' | grep '^Body:' | sed 's/^Body: //' || true)
   echo "$body"
 }
 
@@ -59,7 +62,10 @@ extract_self_note_body() {
   local block="$1"
   echo "$block" | grep -q "Received sync sent message" || { echo ""; return; }
   echo "$block" | grep -qP "^\s*To:.*\Q$ACCOUNT\E" || { echo ""; return; }
-  echo "$block" | sed -n '/^\s*Body:/,/^\s*With profile key/p' | grep -oP '^\s*Body:\s*\K.*' | head -1
+  # A self-sync with no Body: (e.g. a reaction to a past message) makes grep
+  # exit 1 with no match — guard with `|| true` so that doesn't propagate and
+  # trip `set -e`, same issue as extract_body above.
+  echo "$block" | sed -n '/^\s*Body:/,/^\s*With profile key/p' | grep -oP '^\s*Body:\s*\K.*' | head -1 || true
 }
 
 # Extract sender identifier (phone number or UUID) from a single envelope block
