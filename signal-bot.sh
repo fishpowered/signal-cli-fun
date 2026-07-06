@@ -288,6 +288,15 @@ while true; do
       sender="$raw"
       NAME=$(display_name "$sender")
 
+      # Group messages carry a "Group info:" block. This bot only handles 1:1
+      # chats, so a whitelisted contact posting in a group must not be treated
+      # as a personal message to us — otherwise we'd reply to them directly
+      # about something said in a group context.
+      if echo "$block" | grep -q "^\s*Group info:\|^\s*Group Info:"; then
+        log "Ignored group message from $NAME (not a 1:1 chat)"
+        continue
+      fi
+
       if [ "$sender" = "$ACCOUNT" ]; then
         # Self-chat: only a genuine Note-to-Self (sync-sent, addressed to
         # yourself) counts. A sync-sent message you sent to someone else, or a
