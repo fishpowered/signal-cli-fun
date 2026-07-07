@@ -13,6 +13,24 @@ declare -A SENDER_NAMES=(
 )
 ALLOWED_SENDERS=("${!SENDER_NAMES[@]}")
 
+# Groups the bot is allowed to participate in (whitelist), mapped to friendly
+# names for logging. A group's ID only appears once someone has posted in it —
+# create the group, send a message, then grab the ID from the "Group info:"
+# block in the newest inbox/raw_*.txt file and add it here.
+declare -A GROUP_NAMES=(
+  ["s1G9o72Js0CkwDYMudeKnux8wUN7I0V69GaJ9E/w9o4="]="Gaming group"
+)
+ALLOWED_GROUPS=("${!GROUP_NAMES[@]}")
+
+# The bot never replies to every group message — with several people talking
+# that would be way too chatty. Instead, each qualifying message from a
+# whitelisted sender in a whitelisted group has a GROUP_REPLY_CHANCE% chance
+# of getting a reply, with at least GROUP_REPLY_COOLDOWN_SECONDS between the
+# bot's own replies in that group so it doesn't reply back-to-back.
+GROUP_REPLY_CHANCE=100
+GROUP_REPLY_COOLDOWN_SECONDS=300
+declare -A LAST_GROUP_REPLY_TS=()
+
 # Marker prepended to every message the bot sends to itself (Note to Self).
 # Signal echoes our own outgoing self-chat messages back through `receive`
 # just like a real incoming message — without this marker the bot would see
@@ -35,6 +53,12 @@ log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*" | tee -a "$LOG_FILE"; }
 display_name() {
   local id="$1"
   echo "${SENDER_NAMES[$id]:-$id}"
+}
+
+# Friendly name for a group id (falls back to the raw id if unknown)
+group_display_name() {
+  local id="$1"
+  echo "${GROUP_NAMES[$id]:-$id}"
 }
 
 log "Initializing..."
@@ -68,10 +92,34 @@ extract_self_note_body() {
   echo "$block" | sed -n '/^\s*Body:/,/^\s*With profile key/p' | grep -oP '^\s*Body:\s*\K.*' | head -1 || true
 }
 
+# A message you type directly into a group (from your phone) arrives as a
+# nested, indented "Received sync sent message" block just like a self-note,
+# but addressed to the other group members rather than "To: $ACCOUNT" — so
+# extract_self_note_body's To-check would wrongly reject it. This pulls the
+# body out of that same nested section for the group case instead, gated on
+# Group info: being present rather than a self-addressed To:.
+extract_group_self_body() {
+  local block="$1"
+  echo "$block" | grep -q "Received sync sent message" || { echo ""; return; }
+  echo "$block" | grep -qP '^\s*Group [Ii]nfo:' || { echo ""; return; }
+  echo "$block" | sed -n '/^\s*Body:/,/^\s*With profile key/p' | grep -oP '^\s*Body:\s*\K.*' | head -1 || true
+}
+
 # Extract sender identifier (phone number or UUID) from a single envelope block
 extract_sender() {
   local block="$1"
   echo "$block" | grep "Envelope from:" | grep -oP '”\s+\K\S+(?=\s+\(device)' | head -1
+}
+
+# Extract the group ID from a "Group info:"/"Group Info:" block within an
+# envelope, if present. Empty output means this envelope is a 1:1 message.
+extract_group_id() {
+  local block="$1"
+  echo "$block" | grep -qP '^\s*Group [Ii]nfo:' || { echo ""; return; }
+  # Guard with `|| true`: if the Id: line were ever missing, grep -oP would
+  # exit 1 with no match, which (called via a plain GROUP_ID=$(...)
+  # assignment) would trip `set -e` — same footgun as extract_body above.
+  echo "$block" | grep -oP '^\s*Id:\s*\K\S+' | head -1 || true
 }
 
 # Split a raw signal-cli receipt into one chunk per envelope (blank-line separated),
@@ -116,17 +164,47 @@ send_reply() {
   log "Sent → $name: $message"
 }
 
-# Get conversation history file for a sender
+# Send a reply into a group via signal-cli (-g instead of a recipient id).
+# No self-echo marker: unlike self-chat (Note to Self, which Signal syncs back
+# to every linked device including the sender), a normal group send is only
+# synced to *other* devices, never back to the one that sent it — confirmed
+# empirically, none of the bot's own group replies ever reappear through
+# `receive`. So there's no risk of the bot mistaking its own group reply for a
+# new message and no need to visually mark it as bot-authored.
+send_group_reply() {
+  local group_id="$1"
+  local message="$2"
+  local name rc send_output
+  name=$(group_display_name "$group_id")
+
+  send_output=$(signal-cli -a "$ACCOUNT" send -m "$message" -g "$group_id" 2>&1)
+  rc=$?
+
+  if [ "$rc" -ne 0 ]; then
+    log "SEND FAILED → $name (group): $send_output"
+    return 1
+  fi
+  log "Sent → $name (group): $message"
+}
+
+# Get conversation history file for a 1:1 sender
 get_history_file() {
   local sender="$1"
   echo "$HISTORY_DIR/history_${sender}.txt"
 }
 
-# Load conversation history for a sender (last 20 exchanges)
+# Get conversation history file for a group. Group IDs are base64 and contain
+# characters (/, +, =) that are unsafe in filenames, so sanitize first.
+get_group_history_file() {
+  local group_id="$1"
+  local safe
+  safe=$(echo "$group_id" | tr -c 'A-Za-z0-9_-' '_')
+  echo "$HISTORY_DIR/history_group_${safe}.txt"
+}
+
+# Load conversation history from a history file (last 20 exchanges)
 load_history() {
-  local sender="$1"
-  local history_file
-  history_file=$(get_history_file "$sender")
+  local history_file="$1"
 
   if [ -f "$history_file" ]; then
     # Last 20 exchanges (40 lines: user+assistant pairs)
@@ -136,16 +214,24 @@ load_history() {
   fi
 }
 
-# Append a conversation exchange to history
+# Append a conversation exchange to a history file
 save_exchange() {
-  local sender="$1"
+  local history_file="$1"
   local user_msg="$2"
   local assistant_msg="$3"
-  local history_file
-  history_file=$(get_history_file "$sender")
 
   echo "USER: $user_msg" >> "$history_file"
   echo "ASSISTANT: $assistant_msg" >> "$history_file"
+}
+
+# Append a single incoming message with no reply attached — used for group
+# messages the bot decides not to chime in on, so it still has the full
+# thread for context whenever it does reply later.
+save_incoming() {
+  local history_file="$1"
+  local user_msg="$2"
+
+  echo "USER: $user_msg" >> "$history_file"
 }
 
 # Load the character personality file as the system prompt
@@ -163,7 +249,7 @@ $character
 ---
 You are chatting with Matt's partner over Signal, fully in character as the persona above.
 Be natural and stay in character. Keep replies short (1-2 sentences max).
-Respond in the same language as the sender. Only answer the latest message.
+Respond in the same language as the sender.
 EOF
 }
 
@@ -218,8 +304,9 @@ extract_reply() {
 # Send an opening message to a sender we've never talked to before
 initiate_conversation() {
   local sender="$1"
-  local name
+  local name history_file
   name=$(display_name "$sender")
+  history_file=$(get_history_file "$sender")
   log "No history with $name — sending opening message..."
 
   local system_prompt
@@ -238,7 +325,7 @@ initiate_conversation() {
 
   if [ -n "$reply" ]; then
     if send_reply "$sender" "$reply"; then
-      save_exchange "$sender" "$opener_instruction" "$reply"
+      save_exchange "$history_file" "$opener_instruction" "$reply"
     fi
   else
     log "Could not generate an opener for $name (empty LLM response)"
@@ -294,16 +381,28 @@ while true; do
       sender="$raw"
       NAME=$(display_name "$sender")
 
-      # Group messages carry a "Group info:" block. This bot only handles 1:1
-      # chats, so a whitelisted contact posting in a group must not be treated
-      # as a personal message to us — otherwise we'd reply to them directly
-      # about something said in a group context.
-      if echo "$block" | grep -q "^\s*Group info:\|^\s*Group Info:"; then
-        log "Ignored group message from $NAME (not a 1:1 chat)"
-        continue
+      # Group messages carry a "Group info:" block. Only act on it if the
+      # group itself is explicitly whitelisted — a whitelisted contact posting
+      # in some other, unlisted group is not something the bot should touch.
+      GROUP_ID=$(extract_group_id "$block")
+      if [ -n "$GROUP_ID" ]; then
+        group_matched=0
+        for allowed_group in "${ALLOWED_GROUPS[@]}"; do
+          [ "$GROUP_ID" = "$allowed_group" ] && { group_matched=1; break; }
+        done
+
+        if [ "$group_matched" -eq 0 ]; then
+          log "Ignored group message from $NAME (group not whitelisted: $GROUP_ID)"
+          continue
+        fi
       fi
 
-      if [ "$sender" = "$ACCOUNT" ]; then
+      if [ -n "$GROUP_ID" ] && [ "$sender" = "$ACCOUNT" ]; then
+        # A message you typed directly into the whitelisted group — treat it
+        # like any other group participant's message so the group history is
+        # complete, not just what Oona/Ale said.
+        BODY=$(extract_group_self_body "$block")
+      elif [ "$sender" = "$ACCOUNT" ]; then
         # Self-chat: only a genuine Note-to-Self (sync-sent, addressed to
         # yourself) counts. A sync-sent message you sent to someone else, or a
         # bare read-receipt/typing sync with no note content, is not a message
@@ -329,7 +428,49 @@ while true; do
       SYSTEM_PROMPT=$(load_system_prompt)
       USER_MESSAGE="Message from $NAME: $BODY"
 
-      HISTORY=$(load_history "$sender")
+      if [ -n "$GROUP_ID" ]; then
+        GROUP_LABEL=$(group_display_name "$GROUP_ID")
+        HISTORY_FILE=$(get_group_history_file "$GROUP_ID")
+
+        now_ts=$(date +%s)
+        last_ts="${LAST_GROUP_REPLY_TS[$GROUP_ID]:-0}"
+
+        cooldown_ok=0
+        if [ "$(( now_ts - last_ts ))" -ge "$GROUP_REPLY_COOLDOWN_SECONDS" ]; then
+          cooldown_ok=1
+        fi
+
+        should_reply=0
+        if [ "$cooldown_ok" -eq 1 ] && [ "$(( RANDOM % 100 ))" -lt "$GROUP_REPLY_CHANCE" ]; then
+          should_reply=1
+        fi
+
+        if [ "$should_reply" -eq 0 ]; then
+          log "Not chiming in to $GROUP_LABEL this time"
+          save_incoming "$HISTORY_FILE" "$USER_MESSAGE"
+          continue
+        fi
+
+        HISTORY=$(load_history "$HISTORY_FILE")
+        MESSAGES_JSON=$(build_messages_json "$SYSTEM_PROMPT" "$HISTORY" "$USER_MESSAGE")
+
+        RESPONSE=$(call_lmstudio "$MESSAGES_JSON")
+        REPLY=$(extract_reply "$RESPONSE")
+
+        if [ -n "$REPLY" ]; then
+          if send_group_reply "$GROUP_ID" "$REPLY"; then
+            save_exchange "$HISTORY_FILE" "$USER_MESSAGE" "$REPLY"
+            LAST_GROUP_REPLY_TS[$GROUP_ID]=$now_ts
+          fi
+        else
+          log "LLM gave an empty reply for $GROUP_LABEL, not sending anything"
+        fi
+
+        continue
+      fi
+
+      HISTORY_FILE=$(get_history_file "$sender")
+      HISTORY=$(load_history "$HISTORY_FILE")
       MESSAGES_JSON=$(build_messages_json "$SYSTEM_PROMPT" "$HISTORY" "$USER_MESSAGE")
 
       RESPONSE=$(call_lmstudio "$MESSAGES_JSON")
@@ -337,7 +478,7 @@ while true; do
 
       if [ -n "$REPLY" ]; then
         if send_reply "$sender" "$REPLY"; then
-          save_exchange "$sender" "$USER_MESSAGE" "$REPLY"
+          save_exchange "$HISTORY_FILE" "$USER_MESSAGE" "$REPLY"
         fi
       else
         log "LLM gave an empty reply for $NAME, not sending anything"
