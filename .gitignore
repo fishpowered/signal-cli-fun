@@ -1,5 +1,7 @@
-history/
+history/*
+!history/.gitkeep
 *.log
-inbox/
+inbox/*
+!inbox/.gitkeep
 config.sh
 character_profile.md
