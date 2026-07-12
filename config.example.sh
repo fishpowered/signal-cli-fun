@@ -17,7 +17,7 @@ LLM_MODEL="qwen/qwen3.6-35b-a3b"
 # comes in. The "$ACCOUNT" entry is required for self-chat (Note to Self)
 # support — it lets the bot recognize and reply to your own messages to
 # yourself.
-declare -A SENDER_NAMES=(
+declare -A ALLOWED_CONTACTS=(
   ["+15555550101"]="Alice"
   ["11111111-2222-3333-4444-555555555555"]="Bob"
   ["$ACCOUNT"]="You"
@@ -27,6 +27,6 @@ declare -A SENDER_NAMES=(
 # names for logging. A group's ID only appears once someone has posted in it —
 # create the group, send a message, then grab the ID from the "Group info:"
 # block in the newest inbox/raw_*.txt file and add it here.
-declare -A GROUP_NAMES=(
+declare -A ALLOWED_GROUPS=(
   ["ExampleBase64GroupId1234567890abcdefghijkl="]="Example Group"
 )

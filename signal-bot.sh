@@ -15,11 +15,11 @@ if [ ! -f "$CONFIG_FILE" ]; then
   echo "  contacts, and group IDs, then run this again." >&2
   exit 1
 fi
-# Defines ACCOUNT, SENDER_NAMES, GROUP_NAMES — see config.example.sh
+# Defines ACCOUNT, ALLOWED_CONTACTS, ALLOWED_GROUPS — see config.example.sh
 source "$CONFIG_FILE"
 
-ALLOWED_SENDERS=("${!SENDER_NAMES[@]}")
-ALLOWED_GROUPS=("${!GROUP_NAMES[@]}")
+CONTACT_IDS=("${!ALLOWED_CONTACTS[@]}")
+GROUP_IDS=("${!ALLOWED_GROUPS[@]}")
 
 # The bot never replies to every group message — with several people talking
 # that would be way too chatty. Instead, each qualifying message from a
@@ -67,13 +67,13 @@ log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*" | tee -a "$LOG_FILE"; }
 # Friendly name for a sender id (falls back to the raw id if unknown)
 display_name() {
   local id="$1"
-  echo "${SENDER_NAMES[$id]:-$id}"
+  echo "${ALLOWED_CONTACTS[$id]:-$id}"
 }
 
 # Friendly name for a group id (falls back to the raw id if unknown)
 group_display_name() {
   local id="$1"
-  echo "${GROUP_NAMES[$id]:-$id}"
+  echo "${ALLOWED_GROUPS[$id]:-$id}"
 }
 
 log "Initializing..."
@@ -349,7 +349,7 @@ log "=== signal-bot starting (polling every 45s) ==="
 
 # On startup, kick off a conversation with any allowed sender we have no history with
 if [ "$ENABLE_OPENERS" = true ]; then
-  for sender in "${ALLOWED_SENDERS[@]}"; do
+  for sender in "${CONTACT_IDS[@]}"; do
     history_file=$(get_history_file "$sender")
     if [ ! -f "$history_file" ]; then
       initiate_conversation "$sender"
@@ -394,7 +394,7 @@ while true; do
       GROUP_ID=$(extract_group_id "$block")
       if [ -n "$GROUP_ID" ]; then
         group_matched=0
-        for allowed_group in "${ALLOWED_GROUPS[@]}"; do
+        for allowed_group in "${GROUP_IDS[@]}"; do
           [ "$GROUP_ID" = "$allowed_group" ] && { group_matched=1; break; }
         done
 
@@ -404,7 +404,7 @@ while true; do
         fi
       else
         matched=0
-        for allowed in "${ALLOWED_SENDERS[@]}"; do
+        for allowed in "${CONTACT_IDS[@]}"; do
           [ "$raw" = "$allowed" ] && { matched=1; break; }
         done
 
