@@ -2,24 +2,23 @@
 # signal-bot.sh — Read Signal messages and reply via lmstudio
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
 # ── config ─────────────────────────────────────────────────────────────────
-ACCOUNT="+358440537697"
+# Personal details (your phone number, contacts, group IDs) live in a
+# gitignored config.sh so they never end up in version control — see
+# config.example.sh for the format and copy it to get started.
+CONFIG_FILE="$SCRIPT_DIR/config.sh"
+if [ ! -f "$CONFIG_FILE" ]; then
+  echo "signal-bot: missing config.sh" >&2
+  echo "  Copy config.example.sh to config.sh and fill in your own phone number," >&2
+  echo "  contacts, and group IDs, then run this again." >&2
+  exit 1
+fi
+# Defines ACCOUNT, SENDER_NAMES, GROUP_NAMES — see config.example.sh
+source "$CONFIG_FILE"
 
-# Only reply to these sender identifiers (whitelist), mapped to friendly names for logging
-declare -A SENDER_NAMES=(
-  ["+358407180484"]="Oona"
-  ["23398f47-9561-40e3-bf4b-299f83cd8040"]="Ale"
-  ["$ACCOUNT"]="You"
-)
 ALLOWED_SENDERS=("${!SENDER_NAMES[@]}")
-
-# Groups the bot is allowed to participate in (whitelist), mapped to friendly
-# names for logging. A group's ID only appears once someone has posted in it —
-# create the group, send a message, then grab the ID from the "Group info:"
-# block in the newest inbox/raw_*.txt file and add it here.
-declare -A GROUP_NAMES=(
-  ["s1G9o72Js0CkwDYMudeKnux8wUN7I0V69GaJ9E/w9o4="]="Gaming group"
-)
 ALLOWED_GROUPS=("${!GROUP_NAMES[@]}")
 
 # The bot never replies to every group message — with several people talking
@@ -27,7 +26,7 @@ ALLOWED_GROUPS=("${!GROUP_NAMES[@]}")
 # whitelisted sender in a whitelisted group has a GROUP_REPLY_CHANCE% chance
 # of getting a reply, with at least GROUP_REPLY_COOLDOWN_SECONDS between the
 # bot's own replies in that group so it doesn't reply back-to-back.
-GROUP_REPLY_CHANCE=100
+GROUP_REPLY_CHANCE=70
 GROUP_REPLY_COOLDOWN_SECONDS=300
 declare -A LAST_GROUP_REPLY_TS=()
 
@@ -37,12 +36,25 @@ declare -A LAST_GROUP_REPLY_TS=()
 # its own reply next poll and reply to itself forever.
 SELF_ECHO_PREFIX="🤖"
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# When true, the bot proactively messages any whitelisted 1:1 sender it has no
+# history with yet on startup.
+ENABLE_OPENERS=true
+
 LOG_FILE="$SCRIPT_DIR/signal-bot.log"
 INBOX="$SCRIPT_DIR/inbox"
 HISTORY_DIR="$SCRIPT_DIR/history"
 CHARACTER_FILE="$SCRIPT_DIR/character_profile.md"
 LMSTUDIO_URL="http://localhost:1234/v1/chat/completions"
+
+# Your bot's persona lives in a gitignored character_profile.md so it's not
+# forced into version control — see character_profile.example.md for a
+# template and copy it to get started.
+if [ ! -f "$CHARACTER_FILE" ]; then
+  echo "signal-bot: missing character_profile.md" >&2
+  echo "  See character_profile.example.md for a template describing your bot's" >&2
+  echo "  persona, copy it to character_profile.md, and fill it in." >&2
+  exit 1
+fi
 
 # ── helpers ────────────────────────────────────────────────────────────────
 # Single logging function — everything goes through here so the log file and
@@ -237,17 +249,13 @@ save_incoming() {
 # Load the character personality file as the system prompt
 load_system_prompt() {
   local character
-  if [ -f "$CHARACTER_FILE" ]; then
-    character=$(cat "$CHARACTER_FILE")
-  else
-    character="You are Matt's AI assistant."
-  fi
+  character=$(cat "$CHARACTER_FILE")
 
   cat <<EOF
 $character
 
 ---
-You are chatting with Matt's partner over Signal, fully in character as the persona above.
+You are chatting with someone over Signal, fully in character as the persona above.
 Be natural and stay in character. Keep replies short (1-2 sentences max).
 Respond in the same language as the sender.
 EOF
@@ -337,14 +345,18 @@ initiate_conversation() {
 log "=== signal-bot starting (polling every 45s) ==="
 
 # On startup, kick off a conversation with any allowed sender we have no history with
-for sender in "${ALLOWED_SENDERS[@]}"; do
-  history_file=$(get_history_file "$sender")
-  if [ ! -f "$history_file" ]; then
-    initiate_conversation "$sender"
-  else
-    log "History exists for $(display_name "$sender"), skipping opener."
-  fi
-done
+if [ "$ENABLE_OPENERS" = true ]; then
+  for sender in "${ALLOWED_SENDERS[@]}"; do
+    history_file=$(get_history_file "$sender")
+    if [ ! -f "$history_file" ]; then
+      initiate_conversation "$sender"
+    else
+      log "History exists for $(display_name "$sender"), skipping opener."
+    fi
+  done
+else
+  log "Openers disabled (ENABLE_OPENERS=false), skipping startup greetings."
+fi
 
 while true; do
   RECEIPT=$(signal-cli -a "$ACCOUNT" receive 2>&1)
@@ -368,22 +380,14 @@ while true; do
       raw=$(extract_sender "$block")
       [ -z "$raw" ] && continue
 
-      matched=0
-      for allowed in "${ALLOWED_SENDERS[@]}"; do
-        [ "$raw" = "$allowed" ] && { matched=1; break; }
-      done
-
-      if [ "$matched" -eq 0 ]; then
-        log "Ignored message from non-whitelisted contact: $raw"
-        continue
-      fi
-
       sender="$raw"
       NAME=$(display_name "$sender")
 
-      # Group messages carry a "Group info:" block. Only act on it if the
-      # group itself is explicitly whitelisted — a whitelisted contact posting
-      # in some other, unlisted group is not something the bot should touch.
+      # Group messages carry a "Group info:" block. A message in a whitelisted
+      # group is allowed through from ANY member of that group — the 1:1
+      # sender whitelist below only gates direct messages, otherwise
+      # whitelisting a group would be pointless if every member also had to
+      # be individually whitelisted.
       GROUP_ID=$(extract_group_id "$block")
       if [ -n "$GROUP_ID" ]; then
         group_matched=0
@@ -393,6 +397,16 @@ while true; do
 
         if [ "$group_matched" -eq 0 ]; then
           log "Ignored group message from $NAME (group not whitelisted: $GROUP_ID)"
+          continue
+        fi
+      else
+        matched=0
+        for allowed in "${ALLOWED_SENDERS[@]}"; do
+          [ "$raw" = "$allowed" ] && { matched=1; break; }
+        done
+
+        if [ "$matched" -eq 0 ]; then
+          log "Ignored message from non-whitelisted contact: $raw"
           continue
         fi
       fi

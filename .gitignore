@@ -1,2 +1,5 @@
 history/
 *.log
+inbox/
+config.sh
+character_profile.md
