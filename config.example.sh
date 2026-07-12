@@ -6,6 +6,10 @@
 # number signal-cli is registered/linked under).
 ACCOUNT="+15555550100"
 
+# LM Studio model identifier to request — must match a model you have loaded
+# there (check LM Studio's "model" field in its API/server tab).
+LLM_MODEL="qwen/qwen3.6-35b-a3b"
+
 # Only reply to these sender identifiers (whitelist), mapped to friendly names
 # used in logs and conversation history. Keys are either a phone number
 # (+countrycode...) or a Signal UUID — signal-cli reports one or the other

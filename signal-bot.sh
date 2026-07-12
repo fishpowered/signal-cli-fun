@@ -45,6 +45,9 @@ INBOX="$SCRIPT_DIR/inbox"
 HISTORY_DIR="$SCRIPT_DIR/history"
 CHARACTER_FILE="$SCRIPT_DIR/character_profile.md"
 LMSTUDIO_URL="http://localhost:1234/v1/chat/completions"
+# LLM_MODEL is set in config.sh; fall back to this default if an older
+# config.sh (from before this was configurable) doesn't define it.
+LLM_MODEL="${LLM_MODEL:-qwen/qwen3.6-35b-a3b}"
 
 # Your bot's persona lives in a gitignored character_profile.md so it's not
 # forced into version control — see character_profile.example.md for a
@@ -294,8 +297,8 @@ call_lmstudio() {
   local messages_json="$1"
 
   local response
-  response=$(jq -n --argjson messages "$messages_json" \
-    '{"model": "qwen/qwen3.6-35b-a3b", "messages": $messages}' | \
+  response=$(jq -n --arg model "$LLM_MODEL" --argjson messages "$messages_json" \
+    '{"model": $model, "messages": $messages}' | \
     curl -s --max-time 300 "$LMSTUDIO_URL" \
       -H "Content-Type: application/json" \
       -d @-) || true
