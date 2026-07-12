@@ -10,7 +10,7 @@ ACCOUNT="+15555550100"
 # there (check LM Studio's "model" field in its API/server tab).
 LLM_MODEL="qwen/qwen3.6-35b-a3b"
 
-# Only reply to these sender identifiers (whitelist), mapped to friendly names
+# Only reply to these sender identifiers (safelist), mapped to friendly names
 # used in logs and conversation history. Keys are either a phone number
 # (+countrycode...) or a Signal UUID — signal-cli reports one or the other
 # depending on the contact, you'll see which in inbox/raw_*.txt once a message
@@ -23,7 +23,7 @@ declare -A ALLOWED_CONTACTS=(
   ["$ACCOUNT"]="You"
 )
 
-# Groups the bot is allowed to participate in (whitelist), mapped to friendly
+# Groups the bot is allowed to participate in (safelist), mapped to friendly
 # names for logging. A group's ID only appears once someone has posted in it —
 # create the group, send a message, then grab the ID from the "Group info:"
 # block in the newest inbox/raw_*.txt file and add it here.

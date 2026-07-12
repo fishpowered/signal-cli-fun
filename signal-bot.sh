@@ -23,7 +23,7 @@ GROUP_IDS=("${!ALLOWED_GROUPS[@]}")
 
 # The bot never replies to every group message — with several people talking
 # that would be way too chatty. Instead, each qualifying message from a
-# whitelisted sender in a whitelisted group has a GROUP_REPLY_CHANCE% chance
+# safelisted sender in a safelisted group has a GROUP_REPLY_CHANCE% chance
 # of getting a reply, with at least GROUP_REPLY_COOLDOWN_SECONDS between the
 # bot's own replies in that group so it doesn't reply back-to-back.
 GROUP_REPLY_CHANCE=70
@@ -36,7 +36,7 @@ declare -A LAST_GROUP_REPLY_TS=()
 # its own reply next poll and reply to itself forever.
 SELF_ECHO_PREFIX="🤖"
 
-# When true, the bot proactively messages any whitelisted 1:1 sender it has no
+# When true, the bot proactively messages any safelisted 1:1 sender it has no
 # history with yet on startup.
 ENABLE_OPENERS=true
 
@@ -386,11 +386,11 @@ while true; do
       sender="$raw"
       NAME=$(display_name "$sender")
 
-      # Group messages carry a "Group info:" block. A message in a whitelisted
+      # Group messages carry a "Group info:" block. A message in a safelisted
       # group is allowed through from ANY member of that group — the 1:1
-      # sender whitelist below only gates direct messages, otherwise
-      # whitelisting a group would be pointless if every member also had to
-      # be individually whitelisted.
+      # sender safelist below only gates direct messages, otherwise
+      # safelisting a group would be pointless if every member also had to
+      # be individually safelisted.
       GROUP_ID=$(extract_group_id "$block")
       if [ -n "$GROUP_ID" ]; then
         group_matched=0
@@ -399,7 +399,7 @@ while true; do
         done
 
         if [ "$group_matched" -eq 0 ]; then
-          log "Ignored group message from $NAME (group not whitelisted: $GROUP_ID)"
+          log "Ignored group message from $NAME (group not safelisted: $GROUP_ID)"
           continue
         fi
       else
@@ -409,13 +409,13 @@ while true; do
         done
 
         if [ "$matched" -eq 0 ]; then
-          log "Ignored message from non-whitelisted contact: $raw"
+          log "Ignored message from non-safelisted contact: $raw"
           continue
         fi
       fi
 
       if [ -n "$GROUP_ID" ] && [ "$sender" = "$ACCOUNT" ]; then
-        # A message you typed directly into the whitelisted group — treat it
+        # A message you typed directly into the safelisted group — treat it
         # like any other group participant's message so the group history is
         # complete, not just what Oona/Ale said.
         BODY=$(extract_group_self_body "$block")
